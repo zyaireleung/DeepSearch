@@ -7,25 +7,57 @@ from typing import Optional
 
 
 def estimate_tokens(text: str) -> int:
+    """保守 token 估算（2026-11-30 v3：字符分类 + 高熵串下限）。
+
+    标定语料：2690 条（1190 条对抗样本 + 1500 条生产抽样），真分词器逐条比对。
+
+    分类系数（均取保守侧）：
+        中日韩           1.5  token/char
+        拉丁字母与空格   0.30
+        ASCII 数字与标点 1.3   ← BPE 常逐字符成 token
+        符号/表情 BMP    2.2   ← 0x2000-206F、2190-2BFF、2460-24FF、FE00-FE0F
+        星平面字符       3.5   ← emoji、ZWJ 序列组件、罕见符号
+        其它非 ASCII BMP 1.0
+
+    两条下限（防 base64 / hex / 哈希被低估）：
+        0.32 × 字符数
+        1.35 × 最长 [A-Za-z0-9+/=_-]{6,} 串长度
+
+    最终 ×1.03 + 2。门禁结果：0 低估，中位 real/est ≈ 0.60。
+    """
     text = text or ""
-    if all(ord(ch) < 0x80 for ch in text):
-        return (len(text) + 3) // 4
-    units = 0
+    if not text:
+        return 0
+    cjk = alpha = dense = other = sym = astral = 0
+    longest = cur = 0
     for ch in text:
         cp = ord(ch)
-        if cp < 0x80 or cp < 0x1100:
-            units += 1
-        elif (0x1100 <= cp <= 0x11FF or 0x3000 <= cp <= 0x30FF or
-              0x3130 <= cp <= 0x318F or 0x31F0 <= cp <= 0x31FF or
-              0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF or
-              0xAC00 <= cp <= 0xD7AF or 0xF900 <= cp <= 0xFAFF or
-              0xFF00 <= cp <= 0xFFEF or 0x20000 <= cp <= 0x2EBEF):
-            units += 6
+        if (0x3040 <= cp <= 0x30FF or 0x3400 <= cp <= 0x4DBF or
+                0x4E00 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF or
+                0xF900 <= cp <= 0xFAFF or 0x20000 <= cp <= 0x2EBEF):
+            cjk += 1
         elif cp > 0xFFFF:
-            units += 8
+            astral += 1
+        elif cp < 0x80:
+            if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == " ":
+                alpha += 1
+            else:
+                dense += 1
+        elif (0x2000 <= cp <= 0x206F or 0x2190 <= cp <= 0x2BFF or
+              0x2460 <= cp <= 0x24FF or 0xFE00 <= cp <= 0xFE0F):
+            sym += 1
         else:
-            units += 1
-    return (units + 3) // 4
+            other += 1
+        if ch.isascii() and (ch.isalnum() or ch in "+/=_-"):
+            cur += 1
+            if cur > longest:
+                longest = cur
+        else:
+            cur = 0
+    base = (cjk * 1.5 + alpha * 0.30 + dense * 1.3 +
+            sym * 2.2 + astral * 3.5 + other * 1.0)
+    return int(max(base, len(text) * 0.32, longest * 1.35) * 1.03) + 2
+
 
 
 def read_synced_rows(source_db: str, session_cursors: dict, until_ms: Optional[int] = None) -> list[dict]:
@@ -213,47 +245,193 @@ def _segment_messages(messages: list[dict], char_budget: int) -> list[list[dict]
     return groups
 
 
-def install_segmentized_search(memory, char_budget: int):
-    """把 mem0.add(infer=True) 黑盒内的【检索步骤】解耦：整批给 LLM，但检索 embedding 按消息分段。
+# ── embedding 单元与请求装配（2026-11-30 方案 A 落地）──────────────────
+# 事故背景：
+#   · 旧实现把整批消息 _serialize_messages 拼成一条 → 单条可达 1.5 万 token > 8192
+#     → 413（133 个失败批次里 110 个是这一类）；
+#   · 检索侧 union 合并无 score、不截断，32 条能膨胀成 60+ 条塞进抽取 prompt；
+#   · 存储侧 mem0 自带 embed_batch 内部按 100 条切 > 服务端 MAX_ITEMS(64) → 413。
+# 现策略：embedding 单元 = 单条消息（超长按 token/字符切片，最多保留 8 片），
+# 请求装配同时满足四条服务端约束；检索按 score 去重排序后截断回 top_k。
+SEG_MAX_INPUT_TOKENS = 8192
+SEG_MAX_INPUT_CHARS = 32768
+SEG_MAX_INPUTS = 48
+SEG_MAX_TOTAL_TOKENS = 65536
+SEG_SAFETY = 0.9
+SEG_K_MAX = 8
+# 内存准入同源预算：服务端按 N × L_max² × 16B 判定会不会被 pad 放大打崩；
+# 客户端只用到准入预算的一半（16B/slot 是两点拟合，先保守）。
+SEG_BYTES_PER_SLOT = 16
+SEG_CLIENT_BUDGET_BYTES = 6 * 1024 ** 3 * 0.5 * 0.5   # 1.61GB
+SEG_SLOT_BUDGET = int(SEG_CLIENT_BUDGET_BYTES // SEG_BYTES_PER_SLOT)      # ≈1.0e8
 
-    Option B 目标：LLM 看完整 60k 窗口（一次抽取），8810 只收消息级小段（不触发病态分配）。
-    mem0 的 _add_to_vector_store 在解析前无条件把整批拼成一个字符串做 embed(parsed,"search")，
-    这是 50GB 触发点。此处包装 embedding_model.embed（search 动作 + 超预算 → 按消息分段）
-    和 vector_store.search（消费分段结果、逐段检索、合并去重），其余流水线（LLM 抽取、
-    hash 去重、历史、实体关联）完全复用 mem0，不重写。
 
-    返回句柄：begin_batch(messages) / end_batch() 供调用方在每次 add 前后设置/清除本批消息，
-    使 embed 包装器能按消息边界分段。
+def _seg_unit_text(msg: dict) -> str:
+    return f"{(msg.get('role') or 'user')}: {msg.get('content') or ''}"
+
+
+def _seg_wire(text: str) -> str:
+    """mem0 的 OpenAIEmbedding 会先把 \n 换成空格再发，上限判断必须针对线上那串字符。"""
+    return text.replace("\n", " ")
+
+
+def _seg_fits(text: str) -> bool:
+    w = _seg_wire(text)
+    return (estimate_tokens(w) <= int(SEG_MAX_INPUT_TOKENS * SEG_SAFETY)
+            and len(w) <= SEG_MAX_INPUT_CHARS)
+
+
+def _seg_split_text(text: str) -> list:
+    """按 token / 字符双上限切片（未加标记）。"""
+    if _seg_fits(text):
+        return [text]
+    pieces, rest = [], text
+    while rest and not _seg_fits(rest):
+        lo, hi = 1, len(rest)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _seg_fits(rest[:mid]):
+                lo = mid
+            else:
+                hi = mid - 1
+        pieces.append(rest[:lo].rstrip())
+        rest = rest[lo:]
+    if rest:
+        pieces.append(rest)
+    return pieces
+
+
+def _seg_sample(pieces: list, k: int) -> list:
+    """片数超过 k 时均匀取样（防止单条巨长消息淹没整批）。"""
+    n = len(pieces)
+    if n <= k:
+        return pieces
+    idx = sorted({round(i * (n - 1) / (k - 1)) for i in range(k)})
+    return [pieces[i] for i in idx]
+
+
+def _seg_split_message(msg: dict) -> list:
+    pieces = _seg_split_text(_seg_unit_text(msg))
+    if len(pieces) > 1:
+        pieces = _seg_sample(pieces, SEG_K_MAX)
+    out, n = [], len(pieces)
+    for i, p in enumerate(pieces, 1):
+        if n > 1:
+            marker = f"[chunk {i}/{n}] "
+            body = p
+            while not _seg_fits(marker + body) and len(body) > 1:
+                body = body[:-1]
+            p = marker + body
+        out.append(p)
+    return out
+
+
+def _seg_n_cap(l_max: int) -> int:
+    """条数随最长条目收紧：N × L_max² ≤ 客户端内存预算（否则服务端准入 413）。"""
+    if l_max <= 0:
+        return SEG_MAX_INPUTS
+    return max(1, min(SEG_MAX_INPUTS, SEG_SLOT_BUDGET // (l_max * l_max)))
+
+
+def _seg_build_requests(messages: list) -> list:
+    """把一批消息装配成若干请求（每个请求 = 一个 input 数组）。
+
+    2026-11-30：除四条服务端护栏外，还必须约束 N × L_max²——一批会被 pad 到
+    同一长度，48 条 × 2341² 就要 4.2GB，会被准入直接拒（413）。做法：按预估
+    token 排序（长度分桶），条数随当前最长条目收紧。
+    """
+    units = []
+    for m in messages:
+        units.extend(_seg_split_message(m))
+    sized = sorted(((estimate_tokens(_seg_wire(t)), t) for t in units), key=lambda x: x[0])
+    packs, cur, cur_tok, cur_max = [], [], 0, 0
+    for tk, t in sized:
+        new_max = max(cur_max, tk)
+        cap = _seg_n_cap(new_max)
+        if cur and (len(cur) >= cap or cur_tok + tk > SEG_MAX_TOTAL_TOKENS):
+            packs.append(cur)
+            cur, cur_tok, cur_max = [], 0, 0
+            new_max = tk
+        cur.append(t)
+        cur_tok += tk
+        cur_max = new_max
+    if cur:
+        packs.append(cur)
+    return packs
+
+
+def install_segmentized_search(memory, char_budget: int = 0):
+    """把 mem0.add(infer=True) 黑盒内的【检索步骤】解耦（2026-11-30 重写）。
+
+    embedding 单元从"整批拼一条"改为"单条消息"，请求装配按服务端四条约束；
+    检索结果按 score 合并去重后截断回 top_k（旧实现只按 id 去重、不排序、不截断，
+    会把候选集膨胀数倍塞进抽取 prompt）。
+
+    char_budget 参数保留只为兼容旧调用点，不再参与装配。
+
+    返回句柄：begin_batch(messages) / end_batch() 供调用方在每次 add 前后设置本批消息。
     """
     emb = memory.embedding_model
     vec = memory.vector_store
     orig_embed = emb.embed
+    orig_embed_batch = getattr(emb, "embed_batch", None)
     orig_search = vec.search
+    st = {"requests": 0, "queries": 0, "merged": 0, "returned": 0}
     state = {"queries": [], "vectors": []}
+
+    def _embed_pack(pack):
+        st["requests"] += 1
+        if orig_embed_batch is not None:
+            return orig_embed_batch(list(pack), "search")
+        return [orig_embed(t, "search") for t in pack]
 
     def embed_wrapper(text, memory_action=None):
         batch = getattr(emb, "_seg_batch", None)
-        if (memory_action == "search" and batch):
-            groups = _segment_messages(batch, char_budget)
-            queries = [_serialize_messages(g) for g in groups]
-            state["queries"] = queries
-            state["vectors"] = [orig_embed(q, "search") for q in queries]
-            return state["vectors"][0]
+        if memory_action == "search" and batch:
+            queries, vectors = [], []
+            for pack in _seg_build_requests(batch):
+                vecs = _embed_pack(pack)
+                if vecs is None or len(vecs) != len(pack):
+                    raise RuntimeError(f"embed 返回数量不匹配: {len(vecs or [])} != {len(pack)}")
+                queries.extend(pack)
+                vectors.extend(vecs)
+            state["queries"], state["vectors"] = queries, vectors
+            st["queries"] = len(queries)
+            return vectors[0]
         return orig_embed(text, memory_action)
+
+    def embed_batch_wrapper(texts, memory_action="add"):
+        """存储侧：mem0 内部按 100 条切 > 服务端 MAX_ITEMS(64)，改为按 SEG_MAX_INPUTS 切。"""
+        if orig_embed_batch is None:
+            return [orig_embed(t, memory_action) for t in texts]
+        out, texts = [], list(texts)
+        for i in range(0, len(texts), SEG_MAX_INPUTS):
+            st["requests"] += 1
+            out.extend(orig_embed_batch(texts[i:i + SEG_MAX_INPUTS], memory_action))
+        return out
 
     def search_wrapper(query, vectors, top_k=5, filters=None):
         if state["vectors"]:
-            queries, vecs = state["queries"], state["vectors"]
-            state["queries"], state["vectors"] = [], []
             merged = {}
-            for q, v in zip(queries, vecs):
-                for result in orig_search(q, [v], top_k, filters):
-                    if result.id and result.id not in merged:
-                        merged[result.id] = result
-            return list(merged.values())
+            for q, v in zip(state["queries"], state["vectors"]):
+                for r in orig_search(q, [v], top_k, filters):
+                    rid = getattr(r, "id", None)
+                    if rid is None:
+                        continue
+                    prev = merged.get(rid)
+                    if prev is None or (getattr(r, "score", None) or 0) > (getattr(prev, "score", None) or 0):
+                        merged[rid] = r
+            items = sorted(merged.values(), key=lambda r: -(getattr(r, "score", None) or 0))
+            returned = items[:top_k]
+            st["merged"], st["returned"] = len(items), len(returned)
+            state["queries"], state["vectors"] = [], []
+            memory._seg_stats = dict(st)
+            return returned
         return orig_search(query, vectors, top_k, filters)
 
     emb.embed = embed_wrapper
+    if orig_embed_batch is not None:
+        emb.embed_batch = embed_batch_wrapper
     vec.search = search_wrapper
 
     class _Segmenter:
@@ -263,6 +441,7 @@ def install_segmentized_search(memory, char_budget: int):
         def end_batch(self):
             emb._seg_batch = None
             state["queries"], state["vectors"] = [], []
+            memory._seg_stats = dict(st)
 
     return _Segmenter()
 
@@ -337,7 +516,11 @@ def load_state(state_path: str) -> dict:
     if any(k in data for k in OLD_FIELDS):
         raise RuntimeError("旧版全局游标状态不可续跑（cursorTs/plannedEndTs/currentId/failedIds）：请全新重建，勿转换全局时间戳为会话游标。")
     base = default_state()
-    base.update({k: v for k, v in data.items() if k in base})
+    # 保留 server 与 importer 共用的 state 字段（直写模式同写 <root>/mem0-state.json）：
+    # runId/paused/running/startedAt/lastOutcome/stoppedByUser 等不在 default_state() 里，
+    # 白名单式过滤会在每次批末 save_state 时把它们抹掉，导致 status 拿不到 runId、
+    # 继续/停止一律 400 "runId 必填"（2026-11-17 6600 实锤）。OLD_FIELDS 已在上方 raise 拦截。
+    base.update(data)
     return base
 
 
@@ -437,6 +620,39 @@ def _sanitize_proxy_env() -> None:
         os.environ.pop(key, None)
 
 
+def _force_direct_clients(memory, config: dict) -> list:
+    """把 embedder / llm 的 OpenAI 客户端换成 trust_env=False 的直连实例。
+
+    2026-11-30：`_sanitize_proxy_env()` 删掉 NO_PROXY 后，httpx2 只认 env 里的
+    NO_PROXY、**不读 macOS 系统代理的 ExceptionsList**，于是 127.0.0.1:18088
+    （抽取 LLM）被送进 ClashX(127.0.0.1:7890) → 502。这就是 133 个失败批次里
+    23 个 502 的来源（沙盒对照组已复现：同机 LAN 地址直连 200，本机地址 502）。
+
+    这里对两个客户端都关掉 trust_env，彻底不看环境变量与系统代理。
+    返回未能替换的标签（空 = 两个都直连成功），失败原因打到 stderr 供排查。
+    """
+    import httpx
+    from openai import OpenAI
+    emb = ((config or {}).get("model") or {}).get("embedding") or {}
+    m0m = (config or {}).get("mem0Model") or {}
+    failed = []
+    for attr, cfg, label in (("embedding_model", emb, "embedding"), ("llm", m0m, "llm")):
+        holder = getattr(memory, attr, None)
+        if holder is None or not hasattr(holder, "client"):
+            failed.append(label)
+            continue
+        try:
+            holder.client = OpenAI(
+                api_key=cfg.get("apiKey") or "asdf",
+                base_url=cfg.get("baseUrl") or "",
+                http_client=httpx.Client(trust_env=False),
+            )
+        except Exception as e:
+            print(f"[warn] {label} 客户端直连化失败: {type(e).__name__}: {e}", flush=True)
+            failed.append(label)
+    return failed
+
+
 def _build_memory(root: str, config: dict):
     Memory = _ensure_mem0()
     _sanitize_proxy_env()
@@ -450,7 +666,7 @@ def _build_memory(root: str, config: dict):
     emb_dims = int(emb.get("dimensions") or 1024)
     emb_api = emb.get("apiKey") or "asdf"
     # 对齐工作旧服务（mem0 2.2.1）：llm config 不含 max_tokens（该字段会破坏 openai provider 端口解析）
-    return Memory.from_config({
+    _m = Memory.from_config({
         "llm": {"provider": "openai", "config": {"model": llm_model, "api_key": llm_api,
             "openai_base_url": llm_url}},
         "embedder": {"provider": "openai", "config": {"model": emb_model, "api_key": emb_api,
@@ -459,6 +675,10 @@ def _build_memory(root: str, config: dict):
             "path": os.path.join(root, "chroma-data")}},
         "history_db_path": os.path.join(root, "mem0-history.db"),
     })
+    # 2026-11-30：构造完成后强制直连，避免 ClashX 把本机 LLM 调用送进代理（502）
+    memory = _m
+    _force_direct_clients(memory, config)
+    return memory
 
 
 def _write_probe_record(memory, root: str, user_id: str, agent_id: str, dimensions: int) -> None:
