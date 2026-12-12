@@ -24,6 +24,24 @@ const HOME = process.env.HOME || "";
 const WEMM_HOST = process.env.PSM_WEMM_HOST || "192.168.1.112";
 const WEMM_PORT = Number(process.env.PSM_WEMM_PORT || 8810);
 
+// Mage-VL（2026-11-25）：同 112 上的 StreamMind 视觉推理后端，uvicorn :18092
+//  生产实况（2026-11-25 勘查）：cwd=/Users/zyaire/Mage-VL，命令 python -m uvicorn backend.main:app --host 0.0.0.0 --port 18092
+//  env 只带 PYTORCH_ENABLE_MPS_FALLBACK=1 / DCVC_FORCE_PYTORCH=1 / MAGE_STREAM_MAX_NEW_TOKENS=1024，日志 append 到 runtime/logs/service-18092.log
+const MAGE_HOST = process.env.PSM_MAGE_HOST || "192.168.1.112";
+const MAGE_PORT = Number(process.env.PSM_MAGE_PORT || 18092);
+const MAGE_DIR = process.env.PSM_MAGE_DIR || "/Users/zyaire/Mage-VL";
+const MAGE_LOG = process.env.PSM_MAGE_LOG || "runtime/logs/service-18092.log";
+const MAGE_PATH = process.env.PSM_MAGE_PATH || "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+// ---- MeTube 组（2026-12-13）：本机 8081，yt-dlp WebUI ----
+//  start/restart 走 ~/metube/start-metube.sh；stop 按端口 kill。
+//  PSM_METUBE_* 仅用于沙盒回归，生产默认值即真实路径/端口。
+const METUBE_DIR = process.env.PSM_METUBE_DIR || `${HOME}/metube`;
+const METUBE_START = process.env.PSM_METUBE_START || `${METUBE_DIR}/start-metube.sh`;
+const METUBE_LOG = process.env.PSM_METUBE_LOG || `${METUBE_DIR}/metube.log`;
+const METUBE_PORT = Number(process.env.PSM_METUBE_PORT || 8081);
+const METUBE_PATH = process.env.PSM_METUBE_PATH || `${HOME}/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+
 const SERVICES = [
   // DeepSearch 组（2026-10-26）：DeepSearch 控制台
   { id: "deepsearch-console", name: "DeepSearch Console", host: "127.0.0.1", port: 6600, desc: "DeepSearch 控制台" },
@@ -31,6 +49,8 @@ const SERVICES = [
   // （旧 mem0-search 8915 已废弃，2026-11-12 移除）
   { id: "mem0-search-6610", name: "search_server", host: "127.0.0.1", port: 6610, desc: "Mem0 常驻检索（canonical 6610）" },
   { id: "wemm-embed", name: "WeMM Embedding", host: WEMM_HOST, port: WEMM_PORT, desc: "embedding 上游（wemm-fix.sh）" },
+  // Mage-VL 组（2026-11-25）：112 远程 StreamMind 视觉推理后端（uvicorn，独立成组，控制面 1:1）
+  { id: "mage-vl", name: "Mage-VL", host: MAGE_HOST, port: MAGE_PORT, desc: "StreamMind 视觉推理后端（uvicorn）" },
   // Mem0 DB 板块：记忆库只读浏览（2026-11-12 迁到 DeepSearch 新库 + 6620）
   { id: "mem0-browse", name: "mem0-browse-server", host: "127.0.0.1", port: 6620, desc: "Mem0 记忆库只读浏览（新库 6620）" },
   { id: "newapi", name: "New API", host: "127.0.0.1", port: 13000, desc: "new-api LLM 网关（QuantumNous）" },
@@ -39,6 +59,10 @@ const SERVICES = [
   { id: "dsh-session-ingest", name: "dsh-session-ingest", procPattern: "ingest_dsh_sessions.py.*--state .*ov-ingest-state-prod.db", desc: "常驻轮询（60s 增量导入）" },
   // n8n 组（2026-11-04）：工作流自动化，本机 5678（nvm node v24 全局安装，须 v24 on PATH）
   { id: "n8n-server", name: "n8n server", host: "127.0.0.1", port: 5678, desc: "工作流" },
+  // MeTube 组（2026-12-13）：本机 8081，yt-dlp WebUI
+  { id: "metube", name: "MeTube", host: "127.0.0.1", port: METUBE_PORT, desc: "yt-dlp WebUI（本机）" },
+  // OpenMotion 组（2026-11-29）：agentic video studio，本机 4173（MCP+Studio 同进程）
+  { id: "openmotion", name: "OpenMotion", host: "127.0.0.1", port: 4173, desc: "OpenMotion Studio+MCP" },
   // Web Search 组（2026-11-09）：deep-search 检索执行器（不含 n8n——n8n 是通用网关平台，独立成组）
   //  wigolo-direct     : 常驻 daemon :3333，无代理 env 兜底渠道
   //  wigolo-restricted : 常驻 daemon :3334，注入 :7890 代理，仅受限域名
@@ -76,6 +100,13 @@ const N8N_LOG = `/tmp/n8n-server.log`;
 //  direct(:3333)=无代理兜底；restricted(:3334)=注入 :7890 代理仅受限域名；数据层各自 WIGOLO_DATA_DIR 隔离。
 const N24_BIN = process.env.N8N_BIN_DIR || `${HOME}/.nvm/versions/node/v24.14.0/bin`;
 const N8N_SCRIPTS = process.env.N8N_SCRIPTS_DIR || `${HOME}/ToDo/n8n/scripts`;
+
+// ---- OpenMotion 组（2026-11-29）：本机 4173，cd 到 openmotion 跑 npm run dev ----
+const OPENMOTION_DIR = process.env.OPENMOTION_DIR || `${HOME}/openmotion`;
+const OPENMOTION_PORT = 4173;
+const OPENMOTION_LOG = `/tmp/openmotion-api.log`;
+// 启动：加载 .env.development（内含 DATABASE_URL/REDIS_URL），build:studio 后起 api.ts；仅后台化，不常驻本脚本
+const OPENMOTION_START = `cd "${OPENMOTION_DIR}" && PATH="$HOME/.nvm/versions/node/v26.11.1/bin:$PATH" npm run dev > "${OPENMOTION_LOG}" 2>&1 &`;
 const WIGOLO_DIRECT_SCRIPT = `${N8N_SCRIPTS}/wigolo-direct-daemon.sh`;
 const WIGOLO_RESTRICTED_SCRIPT = `${N8N_SCRIPTS}/wigolo-restricted-daemon.sh`;
 const WIGOLO_DIRECT_PORT = 3333;
@@ -105,8 +136,8 @@ const DEEPSEARCH_LOG = `/tmp/deepsearch-console.log`;
 
 // ---- 自启动开关配置（2026-10-27，2026-11-03 增 Mem0）：DeepSearch / OpenViking / Mem0 组是否随 dsh 启动自动拉起一次 ----
 // 开关状态持久化在 ~/.dsh/plugin-service-manager-autostart.json（前端组头开关读写）
-const AUTOSTART_FILE = `${HOME}/.dsh/plugin-service-manager-autostart.json`;
-const AUTOSTART_DEFAULTS = { openviking: true, deepsearch: false, mem0: false };
+const AUTOSTART_FILE = process.env.PSM_AUTOSTART_FILE || `${HOME}/.dsh/plugin-service-manager-autostart.json`;
+const AUTOSTART_DEFAULTS = { openviking: true, deepsearch: false, mem0: false, metube: false };
 
 function loadAutostart() {
   try {
@@ -141,6 +172,32 @@ function portUp(host, port, timeoutMs = 1200) {
   });
 }
 
+/** 远端只读 JSON 探测（当前只给 Mage-VL 的 /api/status 用）：失败一律 resolve(null)，绝不抛。 */
+function httpGetJson(host, port, path, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    try {
+      const req = new (createRequire(import.meta.url)("node:http").request)(
+        { host, port, path, method: "GET", timeout: timeoutMs },
+        (res) => {
+          let data = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => { data += c; if (data.length > 1e5) req.destroy(); });
+          res.on("end", () => {
+            try { done(JSON.parse(data)); } catch { done(null); }
+          });
+        },
+      );
+      req.on("timeout", () => { req.destroy(); done(null); });
+      req.on("error", () => done(null));
+      req.end();
+    } catch {
+      done(null);
+    }
+  });
+}
+
 async function status() {
   const services = [];
   for (const s of SERVICES) {
@@ -165,7 +222,20 @@ async function status() {
     } else {
       running = await portUp(s.host || "127.0.0.1", s.port);
     }
-    services.push({ ...s, running });
+    const entry = { ...s, running };
+    if (s.id === "mage-vl" && running) {
+      // 端口通了再读一次 /api/status：把「加载中 / 就绪 / 在忙」带到面板上，失败就只留端口灯
+      const st = await httpGetJson(s.host, s.port, "/api/status");
+      if (st && typeof st === "object") {
+        entry.state = st.state || "";
+        entry.queuedJobs = Number(st.queued_jobs || 0);
+        const bits = [st.state || "unknown"];
+        if (st.model_device) bits.push(`${st.model_device}/${st.model_dtype || "-"}`);
+        bits.push(`队列 ${entry.queuedJobs}`);
+        entry.detail = bits.join(" · ");
+      }
+    }
+    services.push(entry);
   }
   return { ok: true, services, autostart: loadAutostart() };
 }
@@ -222,6 +292,35 @@ async function controlMem0(action, ids) {
     }
   }
   return results;
+}
+
+/** Mage-VL 组独立控制（112 远程 uvicorn :18092；2026-11-25 用户定：重启=先停再启，不新建远端脚本）
+ *  start  : ssh fire-and-forget 派发 uvicorn（模型加载 10s+，不等通道；成败交给面板轮询 status）
+ *  stop   : ssh lsof -tiTCP:18092 kill（禁 pkill —— 112 上还跑着 wemm 8810 / DeerFlow 8001 等 python）
+ *  restart: stop → sleep 1.2s → start（语义=两个操作，与 wemm 的 kill+重派发同构）
+ */
+async function controlMageVl(action) {
+  const SSH = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", MAGE_HOST];
+  const killCmd = `lsof -tiTCP:${MAGE_PORT} -sTCP:LISTEN | xargs -r kill; true`;
+  const MAGE_ENV = `PATH=${MAGE_PATH} PYTORCH_ENABLE_MPS_FALLBACK=1 DCVC_FORCE_PYTORCH=1 MAGE_STREAM_MAX_NEW_TOKENS=1024`;
+  // nohup + 全重定向 + </dev/null：后台子进程不继承 ssh 的 stdout/stderr 管道，ssh 立即返回（wemm 同款修法）
+  const startCmd =
+    `cd "${MAGE_DIR}" && nohup env ${MAGE_ENV} .venv/bin/python -m uvicorn backend.main:app ` +
+    `--host 0.0.0.0 --port ${MAGE_PORT} >> "${MAGE_LOG}" 2>&1 < /dev/null & echo dispatched`;
+  try {
+    if (action === "stop") {
+      await execFileP("ssh", [...SSH, killCmd], { timeout: 15000 });
+    } else if (action === "start") {
+      await execFileP("ssh", [...SSH, startCmd], { timeout: 15000 });
+    } else if (action === "restart") {
+      await execFileP("ssh", [...SSH, killCmd], { timeout: 15000 });
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await execFileP("ssh", [...SSH, startCmd], { timeout: 15000 });
+    }
+    return { "mage-vl": { ok: true, action } };
+  } catch (e) {
+    return { "mage-vl": { ok: false, action, error: String(e?.message || e) } };
+  }
 }
 
 /** New API 组独立控制（不走 tdai-local.sh）：
@@ -294,6 +393,24 @@ async function controlDeepSearch(action) {
   return results;
 }
 
+/** OpenMotion 组独立控制（2026-11-29）：本机 4173 Studio+MCP，cd 到 openmotion 跑 npm run dev。 */
+async function controlOpenMotion(action) {
+  const results = {};
+  try {
+    if (action === "start") {
+      await execFileP("bash", ["-c", OPENMOTION_START], { timeout: 15000 });
+    } else if (action === "stop") {
+      await execFileP("bash", ["-c", `lsof -tiTCP:${OPENMOTION_PORT} -sTCP:LISTEN | xargs -r kill; true`], { timeout: 10000 });
+    } else if (action === "restart") {
+      await execFileP("bash", ["-c", `lsof -tiTCP:${OPENMOTION_PORT} -sTCP:LISTEN | xargs -r kill; sleep 2; ${OPENMOTION_START}`], { timeout: 20000 });
+    }
+    results["openmotion"] = { ok: true, action };
+  } catch (e) {
+    results["openmotion"] = { ok: false, action, error: String(e?.message || e) };
+  }
+  return results;
+}
+
 /** n8n 组独立控制（不走 tdai-local.sh）：
  *  n8n-server: nohup 起 n8n start（:5678，须 nvm v24 node on PATH）/ lsof 按端口 kill
  */
@@ -310,6 +427,27 @@ async function controlN8n(action) {
     results["n8n-server"] = { ok: true, action };
   } catch (e) {
     results["n8n-server"] = { ok: false, action, error: String(e?.message || e) };
+  }
+  return results;
+}
+
+/** MeTube 组独立控制（2026-12-13）：本机 8081，start/restart 走 start-metube.sh。
+ *  stop 用端口定位进程，避免 pkill 误伤其它 Python 服务。
+ */
+async function controlMetube(action) {
+  const results = {};
+  const killCmd = `for pid in $(lsof -tiTCP:${METUBE_PORT} -sTCP:LISTEN); do kill "$pid"; done; true`;
+  try {
+    if (action === "start") {
+      await execFileP("bash", ["-c", `nohup env PATH="${METUBE_PATH}:$PATH" bash "${METUBE_START}" >> "${METUBE_LOG}" 2>&1 < /dev/null &`], { timeout: 10000 });
+    } else if (action === "stop") {
+      await execFileP("bash", ["-c", killCmd], { timeout: 10000 });
+    } else if (action === "restart") {
+      await execFileP("bash", ["-c", `${killCmd}; sleep 1; nohup env PATH="${METUBE_PATH}:$PATH" bash "${METUBE_START}" >> "${METUBE_LOG}" 2>&1 < /dev/null &`], { timeout: 15000 });
+    }
+    results.metube = { ok: true, action };
+  } catch (e) {
+    results.metube = { ok: false, action, error: String(e?.message || e) };
   }
   return results;
 }
@@ -369,6 +507,11 @@ async function runScript(action, groupId) {
     const anyFail = Object.values(mem0Res).some((r) => r.ok !== true);
     return { ok: !anyFail, action, mem0: mem0Res, stderr: "" };
   }
+  // Mage-VL 组独立控制（2026-11-25）：112 远程 uvicorn :18092，重启=先停再启
+  if (groupId === "magevl") {
+    const mageRes = await controlMageVl(action);
+    return { ok: mageRes["mage-vl"]?.ok === true, action, mage: mageRes, stderr: "" };
+  }
   // New API 组独立控制
   if (groupId === "newapi") {
     const newapiRes = await controlNewApi(action);
@@ -390,6 +533,16 @@ async function runScript(action, groupId) {
   if (groupId === "n8n") {
     const n8nRes = await controlN8n(action);
     return { ok: n8nRes["n8n-server"]?.ok === true, action, n8n: n8nRes, stderr: "" };
+  }
+  // MeTube 组独立控制
+  if (groupId === "metube") {
+    const mtRes = await controlMetube(action);
+    return { ok: mtRes.metube?.ok === true, action, metube: mtRes, stderr: "" };
+  }
+  // OpenMotion 组（2026-11-29）：本机 4173 Studio+MCP
+  if (groupId === "openmotion") {
+    const omRes = await controlOpenMotion(action);
+    return { ok: omRes["openmotion"]?.ok === true, action, openmotion: omRes, stderr: "" };
   }
   // Web Search 组（2026-11-09）：wigolo-direct / wigolo-restricted / mediacrawler
   if (groupId === "websearch") {
@@ -472,7 +625,7 @@ async function apply(ctx, config) {
         const body = await readBody(req);
         const groupId = String(body?.groupId || "");
         const enabled = body?.enabled === true;
-        if (!["openviking", "deepsearch", "mem0", "websearch", "n8n"].includes(groupId)) {
+        if (!["openviking", "deepsearch", "mem0", "websearch", "n8n", "openmotion", "metube"].includes(groupId)) {
           json(res, 400, { ok: false, error: `unknown group: ${groupId}` });
           return;
         }
@@ -491,6 +644,7 @@ async function apply(ctx, config) {
   // 2026-11-03 增 Mem0 组（仅本机 mem0-search）。
   // 只幂等拉起一次，不做无限自启动（服务可被杀，需再起走插件面板）；旧沙盒脚本已归档，任何机制不得再拉起
   const autoStartGroups = async () => {
+    if (process.env.PSM_TEST_NO_AUTOSTART === "1") return;
     try {
       const cfg = loadAutostart();
       const st = await status();
@@ -525,6 +679,9 @@ async function apply(ctx, config) {
       // n8n 组（2026-11-09 加自启动）：随 dsh 启动拉起 n8n server(:5678，须 nvm v24 on PATH)
       if (cfg.n8n && byId.get("n8n-server") === false) {
         toStart.push(() => controlN8n("start"));
+      }
+      if (cfg.metube && byId.get("metube") === false) {
+        toStart.push(() => controlMetube("start"));
       }
       if (toStart.length === 0) {
         ctx.logger?.info?.("[plugin-service-manager] 自启动组均已运行，跳过自动拉起");

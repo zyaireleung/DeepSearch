@@ -37,10 +37,13 @@ window.__ModuleLoader__.load({
       { id: "mem0", name: "Mem0 服务", desc: "检索常驻 canonical 6610", serviceIds: ["mem0-search-6610"], autoStart: true },
       { id: "mem0-db", name: "Mem0 DB", desc: "记忆库只读浏览（新库 6620）", serviceIds: ["mem0-browse"] },
       { id: "embedding", name: "Embedding", desc: "embedding 上游（WeMM 112:8810）", serviceIds: ["wemm-embed"] },
+      { id: "magevl", name: "Mage-VL", desc: "StreamMind 视觉推理后端（112:18092）", serviceIds: ["mage-vl"] },
       { id: "newapi", name: "New API", desc: "new-api LLM 网关", serviceIds: ["newapi"] },
       { id: "openviking", name: "OpenViking", desc: "生产记忆库 + 常驻轮询", serviceIds: ["openviking", "dsh-session-ingest"], autoStart: true },
       { id: "n8n", name: "n8n", desc: "工作流自动化", serviceIds: ["n8n-server"], autoStart: true },
       { id: "websearch", name: "Web Search", desc: "deep-search 执行器：Wigolo 直连/代理 + MediaCrawler", serviceIds: ["wigolo-direct", "wigolo-restricted", "mediacrawler"], autoStart: true },
+      { id: "openmotion", name: "OpenMotion", desc: "agentic video studio（本机 4173 Studio+MCP）", serviceIds: ["openmotion"] },
+      { id: "metube", name: "MeTube", desc: "yt-dlp WebUI（本机 8081）", serviceIds: ["metube"], autoStart: true },
     ];
 
     var ROW = { display: "flex", alignItems: "center", gap: "10px", padding: "8px 12px", borderBottom: "1px solid rgba(127,127,127,.12)", fontSize: "13px" };
@@ -60,7 +63,7 @@ window.__ModuleLoader__.load({
         React.createElement("span", { style: Object.assign({}, DOT, { background: dotColor }) }),
         React.createElement("span", { style: { width: "120px", flex: "none" } }, svc.name),
         React.createElement("span", { style: DIM }, ":" + svc.port),
-        React.createElement("span", { style: { flex: "1", color: "rgba(127,127,127,.6)", fontSize: "11px" } }, svc.desc));
+        React.createElement("span", { style: { flex: "1", color: "rgba(127,127,127,.6)", fontSize: "11px" } }, svc.detail ? svc.desc + " · " + svc.detail : svc.desc));
     }
 
     function AutoStartSwitch(props) {
